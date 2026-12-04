@@ -1,4 +1,4 @@
-name: AQX Food guarded automatic USDA release import
+name: AQX Food guarded automatic USDA release staging
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
       - ".github/scripts/usda_guarded_full_import.py"
       - ".github/workflows/aqx-food-usda-full-import.yml"
   schedule:
-    - cron: "20 4 * * *"
+    - cron: "20 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -38,23 +38,23 @@ jobs:
       - name: Validate importer syntax
         run: python -m py_compile .github/scripts/usda_guarded_full_import.py
 
-      - name: Run guarded USDA release import with bounded retries
+      - name: Stage official USDA releases into private AQX Food review batches
         id: usda-import
         env:
-          AQX_FOOD_FULL_IMPORT_URL: https://vuszqzgldbsscuxdfhdz.supabase.co/functions/v1/aqx-food-github-full-import
+          AQX_FOOD_FULL_IMPORT_URL: https://jqwtldrsjxyfrvgivfsl.supabase.co/functions/v1/aqx-food-import-gateway
         run: |
           for attempt in 1 2 3; do
-            echo "USDA release import attempt ${attempt}/3"
+            echo "USDA release staging attempt ${attempt}/3"
             if python .github/scripts/usda_guarded_full_import.py; then
               exit 0
             fi
             if [ "$attempt" -lt 3 ]; then
               delay=$((attempt * 45))
-              echo "Import attempt failed; retrying in ${delay}s."
+              echo "Staging attempt failed; retrying in ${delay}s."
               sleep "$delay"
             fi
           done
-          echo "USDA release import failed after 3 attempts."
+          echo "USDA release staging failed after 3 attempts."
           exit 1
 
       - name: Create or update critical source quality alert
@@ -66,10 +66,10 @@ jobs:
           WARNING_ISSUES: ${{ steps['usda-import'].outputs.warning_issues }}
         run: |
           issue_number=$(gh issue list --state open --search "AQX Food critical source data quality findings in:title" --json number --jq '.[0].number // empty')
-          body=$(printf 'AQX Food source-data QA found %s critical and %s warning issues.\n\nRun: %s\n\nAffected source rows remain in private staging. No nutrition values were corrected, deleted, or promoted to live records automatically.' "$CRITICAL_ISSUES" "$WARNING_ISSUES" "$RUN_URL")
+          body=$(printf 'AQX Food staging validation found %s rejected and %s warning records.\n\nRun: %s\n\nRecords remain private in staging. No nutrient values were corrected, deleted, or published automatically.' "$CRITICAL_ISSUES" "$WARNING_ISSUES" "$RUN_URL")
           if [ -n "$issue_number" ]; then
             gh issue edit "$issue_number" --body "$body"
-            gh issue comment "$issue_number" --body "Automated source quality audit refreshed the findings."
+            gh issue comment "$issue_number" --body "Automated USDA staging validation refreshed the findings."
           else
             gh issue create --title "AQX Food critical source data quality findings" --body "$body"
           fi
@@ -81,7 +81,7 @@ jobs:
         run: |
           issue_number=$(gh issue list --state open --search "AQX Food critical source data quality findings in:title" --json number --jq '.[0].number // empty')
           if [ -n "$issue_number" ]; then
-            gh issue comment "$issue_number" --body "AQX Food source-data QA reports zero critical issues in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. The quality alert is resolved."
+            gh issue comment "$issue_number" --body "AQX Food staging validation reports zero rejected records in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. The quality alert is resolved."
             gh issue close "$issue_number"
           fi
 
@@ -92,7 +92,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           issue_number=$(gh issue list --state open --search "AQX Food USDA import failure in:title" --json number --jq '.[0].number // empty')
-          body="AQX Food automatic USDA release import failed.\n\nRun: ${RUN_URL}\nCommit: ${GITHUB_SHA}\n\nThe importer will retry on its next scheduled run. Review the run before closing this alert."
+          body="AQX Food automatic USDA release staging failed.\n\nRun: ${RUN_URL}\nCommit: ${GITHUB_SHA}\n\nThe importer will retry on its next scheduled run. Review the run before closing this alert."
           if [ -n "$issue_number" ]; then
             gh issue comment "$issue_number" --body "$body"
           else
@@ -106,6 +106,6 @@ jobs:
         run: |
           issue_number=$(gh issue list --state open --search "AQX Food USDA import failure in:title" --json number --jq '.[0].number // empty')
           if [ -n "$issue_number" ]; then
-            gh issue comment "$issue_number" --body "AQX Food USDA import recovered successfully in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
+            gh issue comment "$issue_number" --body "AQX Food automatic USDA release staging recovered successfully in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."
             gh issue close "$issue_number"
           fi
