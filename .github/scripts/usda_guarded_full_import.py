@@ -155,14 +155,16 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
         raise RuntimeError(f"{data_type}: import batch ID was not returned")
 
     if batch.get("status") in {"ready_for_review", "completed", "completed_with_errors"}:
+        previous = gateway("batch_status", batch_id=batch_id)
+        summary = previous.get("summary") or {}
         return {
             "data_type": data_type,
             "release": release,
             "batch_id": batch_id,
             "status": "already_staged",
             "records": int(batch.get("received_records") or 0),
-            "warnings": 0,
-            "rejected": 0,
+            "warnings": int(summary.get("warning") or 0),
+            "rejected": int(summary.get("rejected") or 0),
         }
     if batch.get("status") != "staging":
         raise RuntimeError(f"{data_type}: batch is not accepting records: {batch.get('status')}")
@@ -170,6 +172,15 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
     archive_path = temp_dir / f"{data_type.replace(' ', '_').replace('/', '_')}.zip"
     archive_bytes = download_archive(archive_url, archive_path)
     archive_sha = sha256_file(archive_path)
+    gateway(
+        "update_manifest",
+        batch_id=batch_id,
+        manifest_patch={
+            "archive_bytes": archive_bytes,
+            "archive_sha256": archive_sha,
+            "downloaded_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
 
     records_sent = 0
     warnings = 0
