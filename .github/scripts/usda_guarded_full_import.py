@@ -170,7 +170,7 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
     if batch.get("status") in {"ready_for_review", "completed", "completed_with_errors"}:
         if batch.get("status") == "ready_for_review":
             while True:
-                normalized = gateway("normalize_batch", batch_id=batch_id, limit=100)
+                normalized = gateway("normalize_batch", batch_id=batch_id, limit=20)
                 if normalized.get("has_more") and int(normalized.get("processed") or 0) + int(normalized.get("failed") or 0) == 0:
                     raise RuntimeError(f"{data_type}: normalization made no progress")
                 if not normalized.get("has_more"):
@@ -264,7 +264,7 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
     normalized_total = 0
     normalization_failed = 0
     while True:
-        normalized = gateway("normalize_batch", batch_id=batch_id, limit=100)
+        normalized = gateway("normalize_batch", batch_id=batch_id, limit=20)
         normalized_total += int(normalized.get("processed") or 0)
         normalization_failed += int(normalized.get("failed") or 0)
         if normalized.get("has_more") and int(normalized.get("processed") or 0) + int(normalized.get("failed") or 0) == 0:
