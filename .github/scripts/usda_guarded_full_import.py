@@ -16,6 +16,7 @@ import requests
 
 GATEWAY = os.environ["AQX_FOOD_FULL_IMPORT_URL"].rstrip("/")
 AUDIENCE = "aqx-food-usda-import"
+SUPABASE_PUBLISHABLE_KEY = "sb_publishable_jSEplGhmQC_cc9aqc1xwVw_PFwyyRaQ"
 USDA_DOWNLOAD_PAGE = "https://fdc.nal.usda.gov/download-datasets/"
 BATCH_SIZE = 50
 MAX_ARCHIVE_BYTES = 250 * 1024 * 1024
@@ -61,7 +62,10 @@ def oidc_token():
 def gateway(action, **payload):
     response = requests.post(
         GATEWAY,
-        headers={"Authorization": f"Bearer {oidc_token()}"},
+        headers={
+            "Authorization": f"Bearer {oidc_token()}",
+            "apikey": SUPABASE_PUBLISHABLE_KEY,
+        },
         json={"action": action, **payload},
         timeout=240,
     )
