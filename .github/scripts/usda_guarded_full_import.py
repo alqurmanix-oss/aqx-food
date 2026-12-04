@@ -41,7 +41,7 @@ DATASETS = [
     {
         "data_type": "Survey (FNDDS)",
         "pattern": re.compile(r"FoodData_Central_survey_food_json_(\d{4}-\d{2}-\d{2})\.zip$"),
-        "member_prefix": "FoodData_Central_survey_food_json_",
+        "member_prefix": "surveyDownload.json",
         "json_prefix": "SurveyFoods.item",
     },
 ]
