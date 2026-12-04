@@ -1,190 +1,279 @@
 #!/usr/bin/env python3
-"""Guarded automatic USDA release importer; idempotent batches and strict archive validation."""
+"""AQX Food: guarded, idempotent staging of official USDA FoodData Central releases."""
+import hashlib
+import html
 import json
 import os
 import pathlib
+import re
 import tempfile
 import zipfile
+from datetime import datetime, timezone
+from urllib.parse import urljoin
 
 import ijson
 import requests
 
 GATEWAY = os.environ["AQX_FOOD_FULL_IMPORT_URL"].rstrip("/")
 AUDIENCE = "aqx-food-usda-import"
-BATCH_SIZE = 100
-STOP_AFTER_BYTES = 390 * 1024 * 1024
-DATASETS = {
-    "FOUNDATION": ("FoundationFoods.item", "FoodData_Central_foundation_food_json_"),
-    "SR_LEGACY": ("SRLegacyFoods.item", "FoodData_Central_sr_legacy_food_json_"),
-    "FNDDS": ("SurveyFoods.item", "surveyDownload.json"),
-}
+USDA_DOWNLOAD_PAGE = "https://fdc.nal.usda.gov/download-datasets/"
+BATCH_SIZE = 50
+MAX_ARCHIVE_BYTES = 250 * 1024 * 1024
+MAX_TOTAL_RECORDS = 150_000
+MAX_RECORD_BYTES = 200_000
+TIMEOUT = (30, 600)
+
+# Import analytical/reference datasets first. Branded Foods is deliberately kept
+# separate because its multi-gigabyte product catalogue needs its own capacity plan.
+DATASETS = [
+    {
+        "data_type": "Foundation",
+        "pattern": re.compile(r"FoodData_Central_foundation_food_json_(\d{4}-\d{2}-\d{2})\.zip$"),
+        "member_prefix": "FoodData_Central_foundation_food_json_",
+        "json_prefix": "FoundationFoods.item",
+    },
+    {
+        "data_type": "SR Legacy",
+        "pattern": re.compile(r"FoodData_Central_sr_legacy_food_json_(\d{4}-\d{2}-\d{2})\.zip$"),
+        "member_prefix": "FoodData_Central_sr_legacy_food_json_",
+        "json_prefix": "SRLegacyFoods.item",
+    },
+    {
+        "data_type": "Survey (FNDDS)",
+        "pattern": re.compile(r"FoodData_Central_survey_food_json_(\d{4}-\d{2}-\d{2})\.zip$"),
+        "member_prefix": "FoodData_Central_survey_food_json_",
+        "json_prefix": "SurveyFoods.item",
+    },
+]
 
 
 def oidc_token():
-    r = requests.get(
+    response = requests.get(
         os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"],
         headers={"Authorization": f"Bearer {os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}"},
-        params={"audience": AUDIENCE}, timeout=30,
+        params={"audience": AUDIENCE},
+        timeout=30,
     )
-    r.raise_for_status()
-    return r.json()["value"]
+    response.raise_for_status()
+    return response.json()["value"]
 
 
 def gateway(action, **payload):
-    r = requests.post(
-        GATEWAY, headers={"Authorization": f"Bearer {oidc_token()}"},
-        json={"action": action, **payload}, timeout=240,
+    response = requests.post(
+        GATEWAY,
+        headers={"Authorization": f"Bearer {oidc_token()}"},
+        json={"action": action, **payload},
+        timeout=240,
     )
-    if not r.ok:
-        raise RuntimeError(f"Gateway {action} failed: HTTP {r.status_code}: {r.text[:700]}")
-    return r.json()
+    if not response.ok:
+        raise RuntimeError(
+            f"Gateway {action} failed: HTTP {response.status_code}: {response.text[:700]}"
+        )
+    return response.json()
 
 
-def normalize(record):
-    category = record.get("foodCategory")
-    if isinstance(category, dict):
-        category = category.get("description") or category.get("name")
-    elif category is not None:
-        category = str(category)
-    excluded = {"fdcId", "description", "dataType", "publicationDate", "foodCategory", "foodNutrients"}
+def discover_releases():
+    response = requests.get(USDA_DOWNLOAD_PAGE, timeout=60)
+    response.raise_for_status()
+    links = re.findall(r"""href\s*=\s*["']([^"']+\.zip(?:\?[^"']*)?)["']""", response.text, re.I)
+    urls = [urljoin(USDA_DOWNLOAD_PAGE, html.unescape(link)) for link in links]
+    found = {}
+    for dataset in DATASETS:
+        for url in urls:
+            filename = url.rsplit("/", 1)[-1].split("?", 1)[0]
+            match = dataset["pattern"].search(filename)
+            if match:
+                found[dataset["data_type"]] = {
+                    "url": url,
+                    "release": match.group(1),
+                    "filename": filename,
+                }
+                break
+        if dataset["data_type"] not in found:
+            raise RuntimeError(
+                f"Official USDA page did not expose a matching JSON ZIP for {dataset['data_type']}"
+            )
+    return found, response.url
+
+
+def download_archive(url, destination):
+    total = 0
+    with requests.get(url, stream=True, timeout=TIMEOUT) as response:
+        response.raise_for_status()
+        length = int(response.headers.get("content-length") or 0)
+        if length > MAX_ARCHIVE_BYTES:
+            raise RuntimeError(f"Archive exceeds the {MAX_ARCHIVE_BYTES}-byte safety limit")
+        with destination.open("wb") as target:
+            for chunk in response.iter_content(1024 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_ARCHIVE_BYTES:
+                    raise RuntimeError(f"Archive exceeded the {MAX_ARCHIVE_BYTES}-byte safety limit")
+                target.write(chunk)
+    if total == 0:
+        raise RuntimeError("USDA returned an empty archive")
+    return total
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def post_records(batch_id, records):
+    response = gateway("stage_records", batch_id=batch_id, records=records)
+    if int(response.get("failed") or 0):
+        raise RuntimeError(
+            f"Staging returned {response.get('failed')} failed records: "
+            f"{json.dumps(response.get('results', [])[:3])}"
+        )
+    return response
+
+
+def import_dataset(dataset, release, archive_url, page_url, temp_dir):
+    data_type = dataset["data_type"]
+    batch_response = gateway(
+        "create_batch",
+        data_type=data_type,
+        source_release=release,
+        manifest={
+            "source": "USDA FoodData Central",
+            "source_page": page_url,
+            "archive_url": archive_url,
+            "archive_filename": archive_url.rsplit("/", 1)[-1],
+            "discovered_at": datetime.now(timezone.utc).isoformat(),
+            "ingestion_policy": "private_staging_only",
+        },
+    )
+    batch_id = batch_response.get("batch_id")
+    batch = batch_response.get("batch") or {}
+    if not batch_id:
+        raise RuntimeError(f"{data_type}: import batch ID was not returned")
+
+    if batch.get("status") in {"ready_for_review", "completed", "completed_with_errors"}:
+        return {
+            "data_type": data_type,
+            "release": release,
+            "batch_id": batch_id,
+            "status": "already_staged",
+            "records": int(batch.get("received_records") or 0),
+            "warnings": 0,
+            "rejected": 0,
+        }
+    if batch.get("status") != "staging":
+        raise RuntimeError(f"{data_type}: batch is not accepting records: {batch.get('status')}")
+
+    archive_path = temp_dir / f"{data_type.replace(' ', '_').replace('/', '_')}.zip"
+    archive_bytes = download_archive(archive_url, archive_path)
+    archive_sha = sha256_file(archive_path)
+
+    records_sent = 0
+    warnings = 0
+    rejected = 0
+    buffer = []
+
+    with zipfile.ZipFile(archive_path) as archive:
+        matches = [
+            item for item in archive.infolist()
+            if not item.is_dir() and item.filename.startswith(dataset["member_prefix"])
+        ]
+        if len(matches) != 1:
+            raise RuntimeError(
+                f"{data_type}: expected one matching JSON member, found {[item.filename for item in matches]}"
+            )
+        with archive.open(matches[0]) as stream:
+            for record in ijson.items(stream, dataset["json_prefix"], use_float=True):
+                if not isinstance(record, dict):
+                    raise RuntimeError(f"{data_type}: non-object record at position {records_sent + len(buffer) + 1}")
+                fdc_id = record.get("fdcId")
+                if fdc_id is None:
+                    raise RuntimeError(f"{data_type}: record missing fdcId")
+                payload = record
+                if len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_RECORD_BYTES:
+                    raise RuntimeError(f"{data_type}: record {fdc_id} exceeds the per-record safety limit")
+                buffer.append({"source_record_id": str(fdc_id), "payload": payload})
+                if records_sent + len(buffer) > MAX_TOTAL_RECORDS:
+                    raise RuntimeError(f"{data_type}: import exceeded the {MAX_TOTAL_RECORDS}-record safety limit")
+                if len(buffer) >= BATCH_SIZE:
+                    result = post_records(batch_id, buffer)
+                    records_sent += len(buffer)
+                    warnings += int(result.get("quality_warning") or 0)
+                    rejected += int(result.get("quality_rejected") or 0)
+                    print(json.dumps({
+                        "dataset": data_type,
+                        "release": release,
+                        "records_staged": records_sent,
+                        "quality_warnings": warnings,
+                        "quality_rejected": rejected,
+                    }), flush=True)
+                    buffer = []
+
+            if buffer:
+                result = post_records(batch_id, buffer)
+                records_sent += len(buffer)
+                warnings += int(result.get("quality_warning") or 0)
+                rejected += int(result.get("quality_rejected") or 0)
+
+    if records_sent < 1:
+        raise RuntimeError(f"{data_type}: archive parsed but contained no records")
+
+    completed = gateway("complete_batch", batch_id=batch_id)
+    if int(completed.get("received_records") or 0) != records_sent:
+        raise RuntimeError(
+            f"{data_type}: batch count mismatch; sent {records_sent}, database reports "
+            f"{completed.get('received_records')}"
+        )
+
+    archive_path.unlink(missing_ok=True)
     return {
-        "fdc_id": str(record["fdcId"]),
-        "description": str(record["description"]),
-        "data_type": record.get("dataType"),
-        "publication_date": record.get("publicationDate"),
-        "food_category": category,
-        "nutrients": record.get("foodNutrients") or [],
-        "source_metadata": {k: v for k, v in record.items() if k not in excluded},
+        "data_type": data_type,
+        "release": release,
+        "batch_id": batch_id,
+        "status": completed.get("status"),
+        "records": records_sent,
+        "warnings": warnings,
+        "rejected": rejected,
+        "archive_bytes": archive_bytes,
+        "archive_sha256": archive_sha,
     }
 
 
-
-def ingest_batch(dataset_code, dataset_version, records):
-    """Retry statement-timeout batches by splitting them; each RPC is atomic."""
-    try:
-        return gateway(
-            "batch",
-            dataset_code=dataset_code,
-            dataset_version=dataset_version,
-            records=records,
-        )
-    except RuntimeError as exc:
-        if "statement timeout" not in str(exc).lower() or len(records) <= 1:
-            raise
-        midpoint = len(records) // 2
-        print(json.dumps({
-            "dataset": dataset_code,
-            "event": "batch_split_after_statement_timeout",
-            "records": len(records),
-            "parts": [midpoint, len(records) - midpoint],
-        }), flush=True)
-        ingest_batch(dataset_code, dataset_version, records[:midpoint])
-        return ingest_batch(dataset_code, dataset_version, records[midpoint:])
-
-
 def main():
-    status_response = gateway("status")
-    status = status_response.get("status")
-    if not isinstance(status, dict):
-        raise RuntimeError("No trusted dataset status returned")
-
+    releases, page_url = discover_releases()
     results = []
-    with tempfile.TemporaryDirectory(prefix="aqx-food-full-import-") as tmp:
-        for code, (prefix, member_prefix) in DATASETS.items():
-            item = status.get(code)
-            if not isinstance(item, dict):
-                raise RuntimeError(f"{code}: missing release metadata")
-            version = item.get("version") or item.get("dataset_version")
-            if not version:
-                raise RuntimeError(f"{code}: trusted dataset version missing")
-            release_status = str(item.get("status") or "")
-            if release_status == "imported":
-                results.append({"dataset": code, "version": version, "status": "already_imported", "records_sent": 0})
-                continue
-            if release_status in {"download_failed", "failed", "error"}:
-                raise RuntimeError(f"{code}: latest USDA release is in failure state {release_status}: {item.get('error_message') or 'no error detail'}")
-            if release_status not in {"downloaded", "queued_for_import", "importing"}:
-                results.append({"dataset": code, "version": version, "status": f"not_ready:{release_status}", "records_sent": 0})
-                continue
-            signed_url = item.get("signed_url")
-            if not signed_url:
-                raise RuntimeError(f"{code}: release is marked {release_status} but signed archive URL is unavailable")
-            archive_path = pathlib.Path(tmp) / f"{code}.zip"
-            with requests.get(signed_url, stream=True, timeout=(30, 600)) as response:
-                response.raise_for_status()
-                with archive_path.open("wb") as target:
-                    for chunk in response.iter_content(1024 * 1024):
-                        if chunk:
-                            target.write(chunk)
+    with tempfile.TemporaryDirectory(prefix="aqx-food-usda-") as tmp:
+        temp_dir = pathlib.Path(tmp)
+        for dataset in DATASETS:
+            release_info = releases[dataset["data_type"]]
+            result = import_dataset(
+                dataset,
+                release_info["release"],
+                release_info["url"],
+                page_url,
+                temp_dir,
+            )
+            results.append(result)
 
-            sent = 0
-            batch = []
-            with zipfile.ZipFile(archive_path) as archive:
-                matches = [
-                    m for m in archive.infolist()
-                    if not m.is_dir() and (m.filename == member_prefix or m.filename.startswith(member_prefix))
-                ]
-                if len(matches) != 1:
-                    raise RuntimeError(f"{code}: expected one JSON member, found {[m.filename for m in matches]}")
-                with archive.open(matches[0]) as stream:
-                    for record in ijson.items(stream, prefix, use_float=True):
-                        if not isinstance(record, dict) or not record.get("fdcId") or not record.get("description"):
-                            raise RuntimeError(f"{code}: invalid record at source position {sent + len(batch) + 1}")
-                        batch.append(normalize(record))
-                        if len(batch) >= BATCH_SIZE:
-                            result = ingest_batch(code, version, batch)
-                            sent += len(batch)
-                            db_bytes = int(result.get("database_bytes") or 0)
-                            print(json.dumps({"dataset": code, "records_sent": sent, "database_bytes": db_bytes}), flush=True)
-                            if db_bytes and db_bytes >= STOP_AFTER_BYTES:
-                                raise RuntimeError(f"Safety stop: database reached {db_bytes} bytes; below 400 MiB RPC guard")
-                            batch = []
-                    if batch:
-                        result = ingest_batch(code, version, batch)
-                        sent += len(batch)
-                        db_bytes = int(result.get("database_bytes") or 0)
-                        print(json.dumps({"dataset": code, "records_sent": sent, "database_bytes": db_bytes}), flush=True)
-                        if db_bytes and db_bytes >= STOP_AFTER_BYTES:
-                            raise RuntimeError(f"Safety stop: database reached {db_bytes} bytes; below 400 MiB RPC guard")
-
-            if sent < 1:
-                raise RuntimeError(f"{code}: archive parsed successfully but contained no food records.")
-            metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-            expected = metadata.get("expected_record_count") or metadata.get("record_count")
-            if expected is not None and sent != int(expected):
-                raise RuntimeError(f"{code}: archive record count mismatch; expected {expected}, parsed {sent}. No release marked imported.")
-            results.append({"dataset": code, "version": version, "records_sent": sent, "status": "loaded_unverified"})
-
-    # Only mark releases imported after all three archives were read completely and exact counts matched.
-    for result in results:
-        if result.get("status") == "loaded_unverified":
-            gateway("finish", dataset_code=result["dataset"], dataset_version=result["version"], status="imported")
-            result["status"] = "imported"
-
-    qa = gateway("qa")
-    critical_issues = int(qa.get("critical_issues") or 0)
-    warning_issues = int(qa.get("warning_issues") or 0)
+    critical_issues = sum(item["rejected"] for item in results)
+    warning_issues = sum(item["warnings"] for item in results)
     output_path = os.environ.get("GITHUB_OUTPUT")
     if output_path:
         with open(output_path, "a", encoding="utf-8") as output:
-            output.write(f"critical_issues={critical_issues}" + chr(10))
-            output.write(f"warning_issues={warning_issues}" + chr(10))
-    print(json.dumps({
-        "event": "aqx_source_quality_audit_completed",
-        "records_scanned": int(qa.get("records_scanned") or 0),
-        "critical_issues": critical_issues,
-        "warning_issues": warning_issues,
-        "live_records_modified": int(qa.get("live_records_modified") or 0),
-    }, ensure_ascii=False), flush=True)
+            output.write(f"critical_issues={critical_issues}\n")
+            output.write(f"warning_issues={warning_issues}\n")
 
     print(json.dumps({
-        "mode": "GUARDED_FULL_USDA_IMPORT",
+        "mode": "USDA_OFFICIAL_RELEASE_STAGING",
         "results": results,
-        "records_imported": sum(int(item.get("records_sent") or 0) for item in results),
-        "full_import_completed": all(item.get("status") in {"imported", "already_imported"} for item in results),
-        "matching_status": "unmatched_pending_review",
-        "safety_stop_bytes": STOP_AFTER_BYTES,
-    }, ensure_ascii=False, indent=2))
+        "records_staged": sum(item["records"] for item in results),
+        "critical_issues": critical_issues,
+        "warning_issues": warning_issues,
+        "publication": "disabled_pending_scientific_review",
+    }, ensure_ascii=False, indent=2), flush=True)
 
 
 if __name__ == "__main__":
