@@ -159,6 +159,13 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
         raise RuntimeError(f"{data_type}: import batch ID was not returned")
 
     if batch.get("status") in {"ready_for_review", "completed", "completed_with_errors"}:
+        if batch.get("status") == "ready_for_review":
+            while True:
+                normalized = gateway("normalize_batch", batch_id=batch_id, limit=100)
+                if normalized.get("has_more") and int(normalized.get("processed") or 0) + int(normalized.get("failed") or 0) == 0:
+                    raise RuntimeError(f"{data_type}: normalization made no progress")
+                if not normalized.get("has_more"):
+                    break
         previous = gateway("batch_status", batch_id=batch_id)
         summary = previous.get("summary") or {}
         return {
@@ -168,7 +175,9 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
             "status": "already_staged",
             "records": int(batch.get("received_records") or 0),
             "warnings": int(summary.get("warning") or 0),
-            "rejected": int(summary.get("rejected") or 0),
+            "rejected": int(summary.get("rejected") or 0) + int(summary.get("failed") or 0),
+            "normalized": int(summary.get("imported") or 0),
+            "normalization_failed": int(summary.get("failed") or 0),
         }
     if batch.get("status") != "staging":
         raise RuntimeError(f"{data_type}: batch is not accepting records: {batch.get('status')}")
@@ -243,6 +252,17 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
             f"{completed.get('received_records')}"
         )
 
+    normalized_total = 0
+    normalization_failed = 0
+    while True:
+        normalized = gateway("normalize_batch", batch_id=batch_id, limit=100)
+        normalized_total += int(normalized.get("processed") or 0)
+        normalization_failed += int(normalized.get("failed") or 0)
+        if normalized.get("has_more") and int(normalized.get("processed") or 0) + int(normalized.get("failed") or 0) == 0:
+            raise RuntimeError(f"{data_type}: normalization made no progress")
+        if not normalized.get("has_more"):
+            break
+
     archive_path.unlink(missing_ok=True)
     return {
         "data_type": data_type,
@@ -251,7 +271,9 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
         "status": completed.get("status"),
         "records": records_sent,
         "warnings": warnings,
-        "rejected": rejected,
+        "rejected": rejected + normalization_failed,
+        "normalized": normalized_total,
+        "normalization_failed": normalization_failed,
         "archive_bytes": archive_bytes,
         "archive_sha256": archive_sha,
     }
