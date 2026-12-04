@@ -16,7 +16,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: aqx-food-guarded-full-import
+  group: aqx-food-core-staging-v2
   cancel-in-progress: false
 
 jobs:
