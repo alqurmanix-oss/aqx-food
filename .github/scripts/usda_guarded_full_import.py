@@ -93,6 +93,15 @@ def discover_releases():
                     "filename": filename,
                 }
                 break
+        if dataset["data_type"] not in found and dataset["data_type"] == "SR Legacy":
+            # USDA SR Legacy is frozen; the official archive uses a month-only date
+            # and is not consistently exposed in the download-page HTML.
+            fixed_url = "https://fdc.nal.usda.gov/fdc-datasets/FoodData_Central_sr_legacy_food_json_2018-04.zip"
+            found["SR Legacy"] = {
+                "url": fixed_url,
+                "release": "2018-04",
+                "filename": fixed_url.rsplit("/", 1)[-1],
+            }
         if dataset["data_type"] not in found:
             raise RuntimeError(
                 f"Official USDA page did not expose a matching JSON ZIP for {dataset['data_type']}"
