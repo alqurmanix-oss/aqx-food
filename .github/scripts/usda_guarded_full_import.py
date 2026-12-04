@@ -35,7 +35,7 @@ DATASETS = [
     },
     {
         "data_type": "SR Legacy",
-        "pattern": re.compile(r"FoodData_Central_sr_legacy_food_json_(\d{4}-\d{2}-\d{2})\.zip$"),
+        "pattern": re.compile(r"FoodData_Central_sr_legacy_food_json_(\d{4}-\d{2}(?:-\d{2})?)\.zip$"),
         "member_prefix": "FoodData_Central_sr_legacy_food_json_",
         "json_prefix": "SRLegacyFoods.item",
     },
@@ -281,6 +281,11 @@ def import_dataset(dataset, release, archive_url, page_url, temp_dir):
 
 def main():
     releases, page_url = discover_releases()
+    print(json.dumps({
+        "event": "official_usda_releases_discovered",
+        "releases": {key: value["release"] for key, value in releases.items()},
+    }), flush=True)
+
     results = []
     with tempfile.TemporaryDirectory(prefix="aqx-food-usda-") as tmp:
         temp_dir = pathlib.Path(tmp)
